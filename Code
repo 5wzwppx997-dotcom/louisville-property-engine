@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Louisville property engine: address in, zoning and neighborhood snapshot out.
+
+Every section of the report is labeled by where its content comes from:
+
+  [LIVE]    pulled from a public API during this run
+  [MANUAL]  not in open data, look it up at the link
+  [LINK]    not automated because the source data is not reliable enough
+  [INPUT]   an assumption the analyst sets
+
+If a source fails, the report says "unavailable". It never turns a failed
+lookup into a "no".
+
+Usage:
+    python property_engine.py "1900 W Muhammad Ali Blvd, Louisville, KY 40203"
+
+Set CENSUS_API_KEY in your environment to include the Census trend table.
+"""
+
+import os
+import sys
+
+import requests
+
+ARCGIS = "https://services1.arcgis.com/79kfd2K6fskCAkyg/arcgis/rest/services"
+ZONING_LAYER = ("https://gis.lojic.org/maps/rest/services/LojicSolutions/"
+                "OpenDataDevelopment/MapServer/15")
+NEIGHBORHOOD_LAYER = ARCGIS + "/Louisville_Jefferson_County_Neighborhoods/FeatureServer/0"
+OPPORTUNITY_ZONE_LAYER = ARCGIS + "/Louisville_EOZ/FeatureServer/0"
+GEOCODER = "https://geocoding.geo.census.gov/geocoder/geographies/onelineaddress"
+
+# Neighborhoods treated as inside the West End Opportunity Partnership (WEOP) area.
+WEOP_NEIGHBORHOODS = {"russell", "portland", "shawnee", "chickasaw", "parkland",
+                      "california", "algonquin", "park hill", "park duvalle"}
+
+ACS_VARS = {"B01003_001E": "population", "B19013_001E": "median_income",
+            "B25077_001E": "median_home_value", "B25064_001E": "median_rent"}
+
+# Starts at 2020 because earlier ACS releases use 2010 tract boundaries, so the
+# same tract code can describe a different area.
+ACS_YEARS = range(2020, 2025)
+
+UNAVAILABLE = "unavailable"
+
+
+class SourceError(RuntimeError):
+    """A data source answered with an error or an unexpected shape."""
+
+
+def _first(attrs, *names):
+    """First non-empty value among several possible field names, ignoring case."""
+    lowered = {k.lower(): v for k, v in (attrs or {}).items()}
+    for name in names:
+        value = lowered.get(name.lower())
+        if value not in (None, "", " "):
+            return value
+    return None
+
+
+def polygon_at_point(layer_url, lon, lat):
+    """Attributes of the polygon containing the point, or None if there is none."""
+    response = requests.get(layer_url + "/query", timeout=60, params={
+        "geometry": f"{lon},{lat}", "geometryType": "esriGeometryPoint",
+        "inSR": 4326, "spatialRel": "esriSpatialRelIntersects",
+        "outFields": "*", "returnGeometry": "false", "f": "json"})
+    response.raise_for_status()
+    body = response.json()
+    # ArcGIS reports failures inside a normal 200 response.
+    if "error" in body or "features" not in body:
+        raise SourceError(f"{layer_url}: {body.get('error', 'no features in response')}")
+    return body["features"][0]["attributes"] if body["features"] else None
+
+
+def geocode(address):
+    """Match an address to coordinates and a 2020 census tract."""
+    response = requests.get(GEOCODER, timeout=60, params={
+        "address": address, "benchmark": "Public_AR_Current",
+        "vintage": "Current_Current", "format": "json"})
+    response.raise_for_status()
+    matches = response.json()["result"]["addressMatches"]
+    if not matches:
+        return None
+    match = matches[0]
+    tract = match["geographies"]["Census Tracts"][0]["GEOID"]
+    return {"matched": match["matchedAddress"],
+            "lon": match["coordinates"]["x"], "lat": match["coordinates"]["y"],
+            "tract_geoid": tract, "county_fips": tract[:5], "tract_code": tract[5:]}
+
+
+def eligibility(lon, lat):
+    """Zoning, neighborhood, and incentive flags. Failed lookups are UNAVAILABLE."""
+    def lookup(layer):
+        try:
+            return polygon_at_point(layer, lon, lat)
+        except (requests.RequestException, SourceError, ValueError) as err:
+            print(f"warning: {err}", file=sys.stderr)
+            return UNAVAILABLE
+
+    zoning, hood, oz = (lookup(layer) for layer in
+                        (ZONING_LAYER, NEIGHBORHOOD_LAYER, OPPORTUNITY_ZONE_LAYER))
+    hood_name = UNAVAILABLE if hood == UNAVAILABLE else _first(hood, "name")
+    if hood_name == UNAVAILABLE:
+        weop = UNAVAILABLE
+    else:
+        weop = bool(hood_name) and hood_name.strip().lower() in WEOP_NEIGHBORHOODS
+    return {
+        "zoning_code": UNAVAILABLE if zoning == UNAVAILABLE else _first(zoning, "ZONING_CODE"),
+        "zoning_name": UNAVAILABLE if zoning == UNAVAILABLE else _first(zoning, "ZONING_NAME"),
+        "neighborhood": hood_name,
+        "opportunity_zone": UNAVAILABLE if oz == UNAVAILABLE else oz is not None,
+        "weop_area": weop,
+    }
+
+
+def acs_trends(tract_code, key, years=ACS_YEARS):
+    """ACS 5-year values by year. Returns (values by year, years with no data)."""
+    series, missing = {}, []
+    for year in years:
+        try:
+            response = requests.get(
+                f"https://api.census.gov/data/{year}/acs/acs5", timeout=30, params={
+                    "get": ",".join(ACS_VARS), "for": f"tract:{tract_code}",
+                    "in": "state:21 county:111", "key": key})
+            response.raise_for_status()
+            header, row = response.json()
+        except (requests.RequestException, ValueError):
+            missing.append(year)
+            continue
+        values = {}
+        for code, label in ACS_VARS.items():
+            raw = row[header.index(code)]
+            # Census uses large negative numbers for "no estimate".
+            values[label] = None if raw is None or float(raw) < 0 else int(float(raw))
+        series[year] = values
+    return series, missing
+
+
+def _number(value, money=False):
+    if value is None:
+        return "n/a"
+    return f"${value:,}" if money else f"{value:,}"
+
+
+def _flag(value):
+    return value if value == UNAVAILABLE else ("yes" if value else "no")
+
+
+def build_report(address, key=None):
+    """Return the report as text, or None if the address has no match."""
+    geo = geocode(address)
+    if geo is None:
+        return None
+    if geo["county_fips"] != "21111":
+        raise ValueError(f"{geo['matched']} is not in Jefferson County, KY")
+    elig = eligibility(geo["lon"], geo["lat"])
+
+    lines = [
+        "LOUISVILLE PROPERTY SNAPSHOT",
+        f"Address:           {geo['matched']}",
+        f"Census tract:      {geo['tract_geoid']}",
+        "",
+        "ZONING [LIVE]",
+        f"Zoning:            {elig['zoning_code'] or 'none found'} ({elig['zoning_name'] or 'no name'})",
+        f"Neighborhood:      {elig['neighborhood'] or 'none found'}",
+        "",
+        "INCENTIVE FLAGS [LIVE] (confirm current program rules before relying on these)",
+        f"Opportunity Zone:  {_flag(elig['opportunity_zone'])}",
+        f"WEOP area:         {_flag(elig['weop_area'])}",
+        "",
+        "NEIGHBORHOOD TREND [LIVE]",
+    ]
+    if not key:
+        lines.append("Set CENSUS_API_KEY to include this table.")
+    else:
+        series, missing = acs_trends(geo["tract_code"], key)
+        if series:
+            lines.append(f"{'year':>6}{'population':>12}{'income':>12}{'home value':>13}{'rent':>9}")
+            for year, d in series.items():
+                lines.append(f"{year:>6}{_number(d['population']):>12}"
+                             f"{_number(d['median_income'], True):>12}"
+                             f"{_number(d['median_home_value'], True):>13}"
+                             f"{_number(d['median_rent'], True):>9}")
+            lines.append("5-year estimates for one tract. Read the direction, not single years.")
+        if missing:
+            lines.append("No data returned for: " + ", ".join(map(str, missing)))
+    lines += [
+        "",
+        "BUILDING AND SALES [MANUAL]   https://jeffersonpva.ky.gov",
+        "CRIME [LINK]                  https://crimemapping.lojic.org",
+        "PERMITS [LINK]                https://data.louisvilleky.gov",
+        "MARKET RATES [INPUT]          https://fred.stlouisfed.org",
+    ]
+    return "\n".join(lines)
+
+
+def main():
+    address = " ".join(sys.argv[1:]).strip() or input("Louisville address: ").strip()
+    try:
+        report = build_report(address, os.environ.get("CENSUS_API_KEY"))
+    except (requests.RequestException, ValueError) as err:
+        sys.exit(f"Could not build the report: {err}")
+    if report is None:
+        sys.exit(f"No match for: {address}")
+    print(report)
+
+
+if __name__ == "__main__":
+    main()
