@@ -1,5 +1,3 @@
-# louisville-property-engine
-enter address in and zoning and neighborhood report comes out
 # Louisville Property Engine
 
 A Python tool that turns a Louisville address into a quick property snapshot: zoning, neighborhood, incentive flags, and Census trends.
